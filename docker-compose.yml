@@ -11,6 +11,10 @@ services:
       - INFERENCE_TIMEOUT=300
       - SEARCH_ENABLED=${SEARCH_ENABLED}
       - BRAVE_API_KEY=${BRAVE_API_KEY}
+      - PERSISTENCE_DB=${PERSISTENCE_DB}
+      - HISTORY_RETENTION_DAYS=${HISTORY_RETENTION_DAYS}
     restart: unless-stopped
     network_mode: host
+    volumes:
+      - ./data:/app/data
 

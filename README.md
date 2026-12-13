@@ -45,6 +45,8 @@ pip install -r requirements.txt
 | `HISTORY_LIMIT` | No | `12` | Maximum conversation turns per user |
 | `SEARCH_ENABLED` | No | `false` | Admin master switch for web search |
 | `BRAVE_API_KEY` | No | *(empty = search disabled)* | Brave Search API key (see [Web search](#web-search-brave-search)) |
+| `PERSISTENCE_DB` | No | `data/history.db` | SQLite path for persisted history + lifetime stats (empty = disabled) |
+| `HISTORY_RETENTION_DAYS` | No | `30` | Days of message retention before pruning (`0` = keep forever) |
 
 ## Web search (Brave Search)
 

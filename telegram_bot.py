@@ -10,11 +10,17 @@ application.  Supports the following slash commands:
 * ``/status`` — show model, context length, max tokens, history limit
 * ``/model`` — show the currently configured LLM model
 * ``/stats`` — show token usage from the last inference (if any)
+                and lifetime cumulative totals (if persistence enabled)
 * ``/search on|off`` — toggle web search for your user account
 * ``/search`` — check current search status
 
 The bot checks an allow-list of user IDs (from ``Config``) before
 processing any message.  Non-allowed users receive a silent refusal.
+
+When ``PERSISTENCE_DB`` is configured, conversation exchanges and
+lifetime token/search stats are persisted to SQLite, conversation
+history is lazily restored on startup, and expired messages are
+pruned per ``HISTORY_RETENTION_DAYS``.
 
 Architecture
 ------------
@@ -25,11 +31,13 @@ tested in isolation without starting the polling loop.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 
 from conversation import ConversationManager, ConversationResponse, build_system_prompt
 from llm_client import InferenceError, LlmClient
+from persistence import PersistenceStore
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -46,6 +54,9 @@ logger = logging.getLogger(__name__)
 
 # (Logging is configured in ``main()`` only; no import-time ``basicConfig`` so
 # importing this module — e.g. from tests — does not touch global logging.)
+
+# How often the periodic retention-pruning task runs (12 hours).
+_PRUNE_INTERVAL_SECONDS = 12 * 3600
 
 
 # ── Per-user state helpers via context user_data ───────────────────────
@@ -111,6 +122,10 @@ class TelegramBot:
     conversation_manager:
         A :class:`ConversationManager` instance.  Created internally when
         *None* so that callers can supply a mocked one for testing.
+    persistence_store:
+        Optional :class:`~persistence.PersistenceStore`.  Created internally
+        from ``config.persistence_db`` when the bot builds its own
+        conversation manager and *None* is passed here.
     """
 
     def __init__(
@@ -118,14 +133,24 @@ class TelegramBot:
         config: Config,
         *,
         conversation_manager: ConversationManager | None = None,
+        persistence_store: PersistenceStore | None = None,
     ) -> None:
         self._config = config
-        self._cm = conversation_manager or ConversationManager(
-            context_length=config.context_length,
-            max_tokens=config.max_tokens,
-            history_limit=config.history_limit,
-            brave_api_key=config.brave_api_key,
-        )
+        self._persistence_store = persistence_store
+        self._prune_task: asyncio.Task | None = None
+        self._cm = conversation_manager
+        if conversation_manager is None:
+            store = persistence_store
+            if store is None and config.persistence_db:
+                store = PersistenceStore(config.persistence_db)
+                self._persistence_store = store
+            self._cm = ConversationManager(
+                context_length=config.context_length,
+                max_tokens=config.max_tokens,
+                history_limit=config.history_limit,
+                brave_api_key=config.brave_api_key,
+                persistence_store=store,
+            )
         # Per-user web-search tool toggle (Off / On).  Default is Off so the
         # web-search tool is never sent unless the user opts in via
         # ``/search on``.  The ``/search query`` one-off path does not touch
@@ -207,21 +232,43 @@ class TelegramBot:
     async def _cmd_stats(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        """Show inference stats from the last response."""
+        """Show inference stats from the last response plus lifetime totals."""
         stats = _get_user_stats(context)
-        if stats.total_tokens == 0:
+
+        # Lifetime cumulative totals from the persistence store, if enabled.
+        lifetime = None
+        if self._persistence_store is not None and update.effective_user:
+            lifetime = self._persistence_store.get_user_record(
+                update.effective_user.id
+            )
+
+        summary = ""
+        if stats.total_tokens > 0:
+            summary = (
+                f"*Last Inference Stats*\n\n"
+                f"Prompt tokens: {stats.prompt_tokens}\n"
+                f"Completion tokens: {stats.completion_tokens}\n"
+                f"Total tokens: {stats.total_tokens}\n"
+            )
+            if stats.tokens_per_second is not None:
+                summary += f"\nSpeed: {stats.tokens_per_second:.1f} tok/s\n"
+        if lifetime is not None and lifetime.total_turns > 0:
+            if summary:
+                summary += "\n"
+            summary += (
+                f"*Lifetime Stats*\n\n"
+                f"Turns: {lifetime.total_turns}\n"
+                f"Prompt tokens: {lifetime.prompt_tokens}\n"
+                f"Completion tokens: {lifetime.completion_tokens}\n"
+                f"Total tokens: "
+                f"{lifetime.prompt_tokens + lifetime.completion_tokens}\n"
+                f"Web searches: {lifetime.total_searches}"
+            )
+        if not summary:
             await update.message.reply_text(  # type: ignore[attr-defined]
                 "No inference stats yet — send a message first!"
             )
             return
-        summary = (
-            f"*Last Inference Stats*\n\n"
-            f"Prompt tokens: {stats.prompt_tokens}\n"
-            f"Completion tokens: {stats.completion_tokens}\n"
-            f"Total tokens: {stats.total_tokens}\n"
-        )
-        if stats.tokens_per_second is not None:
-            summary += f"\nSpeed: {stats.tokens_per_second:.1f} tok/s"
         await update.message.reply_text(summary, parse_mode="Markdown")  # type: ignore[attr-defined]
 
     async def _run_web_search(
@@ -341,6 +388,10 @@ class TelegramBot:
                     search_context=search_context,
                     enable_web_search=False,
                 )
+            # Record this one-off search in lifetime stats, if persistence
+            # store is configured (best-effort; errors are swallowed).
+            if self._persistence_store is not None:
+                self._persistence_store.record_search(user_id)
             await update.message.reply_text(resp.text[:4096])  # type: ignore[attr-defined]
         except InferenceError as exc:
             logger.error("InferenceError for user %d: %s", user_id, exc)
@@ -472,7 +523,56 @@ class TelegramBot:
             MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_message)
         )
 
+        # Persistence lifecycle hooks: startup prune + periodic task, and
+        # clean task cancellation on shutdown.  Assigned as bound methods so
+        # PTB invokes them with the application as argument.
+        app.post_init = self._post_init
+        app.post_shutdown = self._post_shutdown
+
         return app
+
+    # ── Persistence lifecycle ────────────────────────────────────────────
+
+    def _prune_now(self) -> None:
+        """Run one retention-pruning pass against the persistence store."""
+        if self._persistence_store is None:
+            return
+        try:
+            pruned = self._persistence_store.prune_expired(
+                self._config.history_retention_days
+            )
+            if pruned:
+                logger.info(
+                    "Pruned %d expired message(s) from persistence store", pruned
+                )
+        except Exception:
+            # PersistenceStore.prune_expired already swallows sqlite errors;
+            # this catch handles any exotic failure (e.g. task cancel).
+            logger.exception("Persistence pruning failed")
+
+    async def _post_init(self, application: Application) -> None:
+        """PTB hook: prune expired messages at startup, then schedule
+        periodic pruning every ``_PRUNE_INTERVAL_SECONDS``."""
+        if self._persistence_store is None:
+            return
+        self._prune_now()
+        self._prune_task = asyncio.create_task(self._prune_periodic())
+
+    async def _post_shutdown(self, application: Application) -> None:
+        """PTB hook: cancel the periodic pruning task for a clean shutdown."""
+        if self._prune_task is not None:
+            self._prune_task.cancel()
+            try:
+                await self._prune_task
+            except asyncio.CancelledError:
+                pass
+            self._prune_task = None
+
+    async def _prune_periodic(self) -> None:
+        """Repeat ``_prune_now`` every ``_PRUNE_INTERVAL_SECONDS``."""
+        while True:
+            await asyncio.sleep(_PRUNE_INTERVAL_SECONDS)
+            self._prune_now()
 
     def run(self, *, poll_interval: float = 0.5) -> None:
         """Start the bot in a blocking call (starts and stops polling).

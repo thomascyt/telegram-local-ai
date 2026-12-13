@@ -17,6 +17,8 @@ Optional (defaults shown):
     THINKING_MODE               false
     INFERENCE_TIMEOUT           120 (seconds)
     HISTORY_LIMIT               12 conversation turns
+    PERSISTENCE_DB              data/history.db
+    HISTORY_RETENTION_DAYS      30 (0 = keep forever)
 """
 
 from __future__ import annotations
@@ -55,6 +57,20 @@ def _parse_int_strict(name: str, default: int) -> int:
         raise RuntimeError(
             f"{name} must be a positive integer, got {v}"
         )
+    return v
+
+
+def _parse_non_negative_int_strict(name: str, default: int) -> int:
+    """Parse a non-negative integer from an environment variable."""
+    value = _env(name)
+    if value is None:
+        return default
+    try:
+        v = int(value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer, got {value!r}") from exc
+    if v < 0:
+        raise RuntimeError(f"{name} must be non-negative, got {v}")
     return v
 
 
@@ -169,6 +185,8 @@ class Config:
     history_limit: int = 12
     brave_api_key: str | None = None
     search_enabled: bool = False
+    persistence_db: str = ""
+    history_retention_days: int = 30
 
     def __post_init__(self) -> None:
         """Cross-field and intra-field validation for frozen dataclass.
@@ -201,6 +219,12 @@ class Config:
             raise ValueError(
                 f"temperature must be in range [0.0, 2.0], got {temperature!r}"
             )
+        retention = object.__getattribute__(self, "history_retention_days")
+        if not isinstance(retention, int) or retention < 0:
+            raise ValueError(
+                f"history_retention_days must be a non-negative integer, "
+                f"got {retention!r}"
+            )
 
     def is_user_allowed(self, user_id: int) -> bool:
         """Return True when *user_id* is on the Telegram allowlist."""
@@ -226,4 +250,8 @@ def load_config() -> Config:
         history_limit=_parse_int_strict("HISTORY_LIMIT", 12),
         brave_api_key=_env("BRAVE_API_KEY"),
         search_enabled=_parse_bool_strict("SEARCH_ENABLED", False),
+        persistence_db=_env("PERSISTENCE_DB", "data/history.db") or "data/history.db",
+        history_retention_days=_parse_non_negative_int_strict(
+            "HISTORY_RETENTION_DAYS", 30
+        ),
     )

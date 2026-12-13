@@ -23,6 +23,12 @@ htmlcov/
 .env
 .env.local
 
+# Persistence SQLite database (never commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+
 # OS
 .DS_Store
 Thumbs.db

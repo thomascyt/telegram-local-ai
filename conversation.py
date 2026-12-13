@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from llm_client import InferenceStats, ToolCall, _extract_tool_calls, parse_tool_arguments
+from persistence import PersistenceStore
 from web_search import WebSearchClient, WebSearchError
 
 logger = logging.getLogger(__name__)
@@ -143,6 +144,12 @@ class ConversationManager:
     safety_margin:
         Fraction of available budget reserved as a conservative cushion
         (default ``0.1``, i.e. 10 %).
+    persistence_store:
+        Optional :class:`~persistence.PersistenceStore`.  When provided,
+        each committed exchange is written to SQLite and histories are
+        lazily restored from the database on first access after a restart.
+        All store failures are swallowed inside the store itself, so they
+        never affect in-memory behaviour.
     """
 
     def __init__(
@@ -154,6 +161,7 @@ class ConversationManager:
         system_prompt: str = _SYSTEM_PROMPT_TEMPLATE,
         safety_margin: float = 0.1,
         brave_api_key: str | None = None,
+        persistence_store: PersistenceStore | None = None,
     ) -> None:
         if history_limit < 1:
             raise ValueError("history_limit must be >= 1")
@@ -172,6 +180,7 @@ class ConversationManager:
         self._system_prompt = system_prompt
         self._safety_margin = safety_margin
         self._brave_api_key = brave_api_key
+        self._persistence_store = persistence_store
         # Per-user message lists; insertion-ordered since Python 3.7+.
         self._histories: OrderedDict[int, list[dict[str, str]]] = (
             OrderedDict()
@@ -224,7 +233,52 @@ class ConversationManager:
                 {"role": "system", "content": self._system_prompt}
             ]
             self._histories.move_to_end(user_id, last=False)
+            self._restore_from_store(user_id)
         return self._histories[user_id]
+
+    def _restore_from_store(self, user_id: int) -> None:
+        """Lazily load *user_id*'s persisted history into a fresh entry.
+
+        Called only when the in-memory history is created.  The most recent
+        ``history_limit`` turns are restored (older rows stay in SQLite but
+        are excluded from the prompt, matching in-memory trimming rules).
+        """
+        store = self._persistence_store
+        if store is None:
+            return
+        stored = store.load_history(user_id)
+        if not stored:
+            return
+        max_messages = self._history_limit * 2
+        if len(stored) > max_messages:
+            stored = stored[-max_messages:]
+        self._histories[user_id].extend(stored)
+        logger.info(
+            "Restored %d persisted messages for user %d", len(stored), user_id
+        )
+
+    def _persist_exchange(
+        self,
+        user_id: int,
+        content: str,
+        reply_text: str,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        searches: int = 0,
+    ) -> None:
+        """Write one committed exchange to the store, if configured."""
+        store = self._persistence_store
+        if store is None:
+            return
+        store.save_exchange(
+            user_id,
+            content,
+            reply_text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            searches=searches,
+        )
 
     def _remove_user(self, user_id: int) -> None:
         """Permanently remove a user's history and lock."""
@@ -470,6 +524,16 @@ class ConversationManager:
             )
             self._trim_inplace(self._histories[user_id], budget)
 
+            # Persist the committed exchange (best-effort; store swallows
+            # its own errors so in-memory history is never affected).
+            self._persist_exchange(
+                user_id,
+                content,
+                reply_text,
+                prompt_tokens=stats.prompt_tokens if stats else 0,
+                completion_tokens=stats.completion_tokens if stats else 0,
+            )
+
             # Step 4: Build and return ConversationResponse (still holding lock).
             snapshot = copy.deepcopy(self._get_history(user_id))
             return ConversationResponse(text=reply_text, stats=stats, snapshot=snapshot)
@@ -510,6 +574,7 @@ class ConversationManager:
 
             if assistant_reply is not None:
                 history.append({"role": "assistant", "content": assistant_reply})
+                self._persist_exchange(user_id, content, assistant_reply)
 
             # Drop any ``tool`` messages that ``_run_with_tools`` appended to
             # *messages* while executing web-search calls; only the final
@@ -530,6 +595,19 @@ class ConversationManager:
         -------
         list[dict[str, str]] or None — ``None`` if the user has no history.
         """
+        if user_id not in self._histories and self._persistence_store is not None:
+            # Peek at the store without creating an empty in-memory entry,
+            # so users with no persisted history still get ``None``.
+            stored = self._persistence_store.load_history(user_id)
+            if stored:
+                max_messages = self._history_limit * 2
+                if len(stored) > max_messages:
+                    stored = stored[-max_messages:]
+                self._histories[user_id] = [
+                    {"role": "system", "content": self._system_prompt},
+                    *stored,
+                ]
+                self._histories.move_to_end(user_id, last=False)
         if user_id not in self._histories:
             return None
         # Return a deep copy to prevent mutation of internal state
@@ -538,11 +616,15 @@ class ConversationManager:
     async def clear_user(self, user_id: int) -> None:
         """Remove only *user_id*'s conversation history.
 
-        Lock is preserved so concurrent access remains serialised.
+        Lock is preserved so concurrent access remains serialised.  When a
+        persistence store is configured, the user's persisted messages and
+        lifetime stats are deleted as well.
         """
         async with self._get_lock(user_id):
             # Only clear the history — keep the lock stable
             self._histories.pop(user_id, None)
+            if self._persistence_store is not None:
+                self._persistence_store.clear_user(user_id)
 
     def _trim_inplace(self, messages: list[dict[str, str]], budget: ContextBudget) -> None:
         """Trim *messages* in-place for context budget and history limit.
