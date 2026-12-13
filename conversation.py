@@ -265,7 +265,6 @@ class ConversationManager:
         *,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
-        searches: int = 0,
     ) -> None:
         """Write one committed exchange to the store, if configured."""
         store = self._persistence_store
@@ -277,8 +276,16 @@ class ConversationManager:
             reply_text,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            searches=searches,
         )
+
+    def _record_search(self, user_id: int) -> None:
+        """Best-effort increment of the user's lifetime search counter."""
+        store = self._persistence_store
+        if store is None:
+            return
+        # record_search swallows its own errors and returns a bool, so the
+        # return value (and its success/failure) need not be acted on here.
+        store.record_search(user_id)
 
     def _remove_user(self, user_id: int) -> None:
         """Permanently remove a user's history and lock."""
@@ -289,6 +296,7 @@ class ConversationManager:
 
     async def _run_with_tools(
         self,
+        user_id: int,
         llm_client: Any,
         messages: list[dict[str, str]],
         enable_web_search: bool,
@@ -340,6 +348,11 @@ class ConversationManager:
                     result_text = "web_search returned no query."
                 else:
                     result_text = await self._execute_web_search(query)
+                    if result_text:
+                        # One-off searches record themselves via the bot; the
+                        # tool-calling path has no such hook, so count it here.
+                        # (A search that returned no context is not counted.)
+                        self._record_search(user_id)
                 current_messages.append(
                     {
                         "role": "tool",
@@ -483,7 +496,7 @@ class ConversationManager:
             # if the model asks to use it, execute the tool and re-invoke
             # until it produces a final answer or we hit the iteration cap.
             assistant_reply = await self._run_with_tools(
-                llm_client, messages, enable_web_search
+                user_id, llm_client, messages, enable_web_search
             )
             reply_text = assistant_reply.text if hasattr(assistant_reply, 'text') else str(assistant_reply)
 
@@ -595,23 +608,16 @@ class ConversationManager:
         -------
         list[dict[str, str]] or None — ``None`` if the user has no history.
         """
-        if user_id not in self._histories and self._persistence_store is not None:
-            # Peek at the store without creating an empty in-memory entry,
-            # so users with no persisted history still get ``None``.
-            stored = self._persistence_store.load_history(user_id)
-            if stored:
-                max_messages = self._history_limit * 2
-                if len(stored) > max_messages:
-                    stored = stored[-max_messages:]
-                self._histories[user_id] = [
-                    {"role": "system", "content": self._system_prompt},
-                    *stored,
-                ]
-                self._histories.move_to_end(user_id, last=False)
-        if user_id not in self._histories:
-            return None
-        # Return a deep copy to prevent mutation of internal state
-        return copy.deepcopy(self._histories[user_id])
+        async with self._get_lock(user_id):
+            history = self._get_history(user_id)
+            # ``_get_history`` always creates an entry (system prompt only),
+            # so a user with no turns and no persisted history would leave a
+            # phantom entry behind.  Drop it and report ``None`` instead.
+            if len(history) <= 1:
+                self._histories.pop(user_id, None)
+                return None
+            # Return a deep copy to prevent mutation of internal state
+            return copy.deepcopy(history)
 
     async def clear_user(self, user_id: int) -> None:
         """Remove only *user_id*'s conversation history.

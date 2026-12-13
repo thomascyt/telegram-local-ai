@@ -21,6 +21,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "THINKING_MODE",
         "INFERENCE_TIMEOUT",
         "HISTORY_LIMIT",
+        "PERSISTENCE_DB",
     ]
     for key in keys_to_remove:
         monkeypatch.delenv(key, raising=False)
@@ -359,3 +360,31 @@ def test_default_history_limit_is_twelve(monkeypatch: pytest.MonkeyPatch):
     """Default HISTORY_LIMIT is 12 conversation turns."""
     cfg = _load(monkeypatch, TELEGRAM_BOT_TOKEN="t")
     assert cfg.history_limit == 12
+
+
+# ── PERSISTENCE_DB parsing ──────────────────────────────────────────
+
+
+def test_persistence_db_default_when_unset(monkeypatch: pytest.MonkeyPatch):
+    """Unset PERSISTENCE_DB falls back to the documented default."""
+    cfg = _load(monkeypatch, TELEGRAM_BOT_TOKEN="t")
+    assert cfg.persistence_db == "data/history.db"
+
+
+def test_persistence_db_blank_disables(monkeypatch: pytest.MonkeyPatch):
+    """An explicitly empty PERSISTENCE_DB disables persistence."""
+    cfg = _load(monkeypatch, TELEGRAM_BOT_TOKEN="t", PERSISTENCE_DB="")
+    assert cfg.persistence_db == ""
+
+
+def test_persistence_db_custom_value_preserved(monkeypatch: pytest.MonkeyPatch):
+    """A custom PERSISTENCE_DB path is preserved exactly."""
+    cfg = _load(monkeypatch, TELEGRAM_BOT_TOKEN="t", PERSISTENCE_DB="/tmp/custom.db")
+    assert cfg.persistence_db == "/tmp/custom.db"
+
+
+def test_persistence_db_whitespace_only_disables(monkeypatch: pytest.MonkeyPatch):
+    """A whitespace-only PERSISTENCE_DB counts as disabled."""
+    cfg = _load(monkeypatch, TELEGRAM_BOT_TOKEN="t", PERSISTENCE_DB="   ")
+    assert cfg.persistence_db == ""
+

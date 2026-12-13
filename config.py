@@ -37,6 +37,19 @@ def _env(name: str, default: str | None = None) -> str | None:
     return value.strip()
 
 
+def _env_or_blank(name: str, default: str | None = None) -> str | None:
+    """Return a stripped environment variable, preserving a blank value.
+
+    Distinct from :func:`_env`, which treats blank as unset.  Used for
+    variables where an explicitly empty value is meaningful (e.g.
+    ``PERSISTENCE_DB=`` means persistence is disabled).
+    """
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip()
+
+
 def _env_required(name: str) -> str:
     value = _env(name)
     if value is None:
@@ -250,7 +263,7 @@ def load_config() -> Config:
         history_limit=_parse_int_strict("HISTORY_LIMIT", 12),
         brave_api_key=_env("BRAVE_API_KEY"),
         search_enabled=_parse_bool_strict("SEARCH_ENABLED", False),
-        persistence_db=_env("PERSISTENCE_DB", "data/history.db") or "data/history.db",
+        persistence_db=_env_or_blank("PERSISTENCE_DB", "data/history.db"),
         history_retention_days=_parse_non_negative_int_strict(
             "HISTORY_RETENTION_DAYS", 30
         ),

@@ -20,6 +20,7 @@ from conversation import (
     _estimate_tokens,
 )
 from llm_client import InferenceError, InferenceResult
+from persistence import PersistenceStore
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -919,6 +920,70 @@ class TestRunWithTools:
         resp = await cm.respond(7, "x", llm, enable_web_search=True)
         # After MAX_TOOL_CALL_ITERATIONS the loop gives up.
         assert len(llm.calls) == MAX_TOOL_CALL_ITERATIONS
+
+
+class TestSearchCountingAndRestore:
+    """Regression tests for the review findings fixed in the persistence pass."""
+
+    @pytest.mark.asyncio
+    async def test_tool_path_search_is_counted(self, tmp_path):
+        """A web_search executed through the tool path (``/search on``) must
+        increment the lifetime search counter, exactly like the one-off
+        ``/search query`` path."""
+        store = PersistenceStore(str(tmp_path / "history.db"))
+        cm = ConversationManager(
+            context_length=4096,
+            max_tokens=64,
+            history_limit=5,
+            persistence_store=store,
+        )
+        llm = _ToolMockLLM(
+            [
+                [{"id": "c1", "type": "function",
+                  "function": {"name": "web_search", "arguments": '{"query": "news"}'}}],
+                [],
+            ]
+        )
+        with patch.object(
+            ConversationManager, "_execute_web_search", new=AsyncMock(return_value="context")
+        ) as exec_mock:
+            resp = await cm.respond(7, "search for me", llm, enable_web_search=True)
+
+        assert resp.text == "final answer"
+        exec_mock.assert_awaited_once_with("news")
+        rec = store.get_user_record(7)
+        assert rec is not None
+        assert rec.total_searches == 1
+
+    @pytest.mark.asyncio
+    async def test_get_messages_returns_none_when_store_empty(self, tmp_path):
+        """A user with no persisted history must get ``None``, and the peek
+        must not leave a phantom system-only entry in ``_histories``."""
+        cm = ConversationManager(
+            context_length=4096,
+            max_tokens=64,
+            history_limit=5,
+            persistence_store=PersistenceStore(str(tmp_path / "history.db")),
+        )
+        assert await cm.get_messages(42) is None
+        assert 42 not in cm._histories
+
+    @pytest.mark.asyncio
+    async def test_get_messages_restores_from_store(self, tmp_path):
+        store = PersistenceStore(str(tmp_path / "history.db"))
+        store.save_exchange(11, "hello", "hi there")
+
+        cm = ConversationManager(
+            context_length=4096,
+            max_tokens=64,
+            history_limit=5,
+            persistence_store=store,
+        )
+        msgs = await cm.get_messages(11)
+        assert msgs is not None
+        assert msgs[0]["role"] == "system"
+        contents = [m["content"] for m in msgs]
+        assert "hello" in contents and "hi there" in contents
 
 
 class TestBuildSystemPrompt:
