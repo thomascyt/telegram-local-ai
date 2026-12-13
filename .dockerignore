@@ -1,0 +1,32 @@
+# Secrets — the image must never contain real credentials.
+# Runtime configuration is injected via environment variables (docker-compose).
+.env
+.env.local
+
+# Version control
+.git
+.gitignore
+
+# Virtual environment
+.venv
+venv
+
+# Python caches / test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local persistence data (mounted at runtime via the ./data volume)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

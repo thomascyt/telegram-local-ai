@@ -601,6 +601,10 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)-8s %(name)s - %(message)s",
     )
+    # httpx logs every request URL at INFO, and Telegram request URLs embed
+    # the bot token (…/bot<TOKEN>/getUpdates). Keep httpx at WARNING so the
+    # token never reaches stdout / docker logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     try:
         config = load_config()
