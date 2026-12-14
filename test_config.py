@@ -88,6 +88,16 @@ def test_token_masked_in_repr(monkeypatch: pytest.MonkeyPatch):
     assert "secret-token" not in r
 
 
+def test_brave_api_key_masked_in_repr(monkeypatch: pytest.MonkeyPatch):
+    """The Brave API key must not appear in the repr of Config."""
+    cfg = _load(
+        monkeypatch,
+        TELEGRAM_BOT_TOKEN="t",
+        BRAVE_API_KEY="secret-brave-key",
+    )
+    assert "secret-brave-key" not in repr(cfg)
+
+
 def test_allowlist_parsing_variations(monkeypatch: pytest.MonkeyPatch):
     """Allowlist with whitespace and single value."""
     cfg = _load(
@@ -326,6 +336,23 @@ def test_url_https_is_valid(monkeypatch: pytest.MonkeyPatch):
         LLM_BASE_URL="https://api.example.com/v1",
     )
     assert cfg.llm_base_url == "https://api.example.com/v1"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://localhost:99999/v1",
+        "http://localhost:abc/v1",
+        "http://localhost:0/v1",
+        "http://[::1/v1",
+    ],
+)
+def test_url_invalid_port_or_host_raises_runtime_error(
+    monkeypatch: pytest.MonkeyPatch, bad_url: str
+):
+    """Malformed ports/IPv6 raise RuntimeError, not raw urllib ValueError."""
+    with pytest.raises(RuntimeError, match="LLM_BASE_URL"):
+        _load(monkeypatch, TELEGRAM_BOT_TOKEN="t", LLM_BASE_URL=bad_url)
 
 
 def test_non_positive_user_id(monkeypatch: pytest.MonkeyPatch):

@@ -479,7 +479,7 @@ class TestLlmClient:
 
     @pytest.mark.asyncio
     async def test_http_connect_error(self, monkeypatch):
-        """Connection failures should raise InferenceError."""
+        """Connection failures should raise InferenceError with reason='connect'."""
         cfg = _make_config(monkeypatch, "http://127.0.0.1:8080/v1")
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -490,6 +490,23 @@ class TestLlmClient:
         with pytest.raises(InferenceError) as exc_info:
             await client.complete([{"role": "user", "content": "Hi"}])
         assert "connection" in str(exc_info.value).lower()
+        assert exc_info.value.reason == "connect"
+        await client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_http_timeout_error(self, monkeypatch):
+        """Timeouts should raise InferenceError with reason='timeout'."""
+        cfg = _make_config(monkeypatch, "http://127.0.0.1:8080/v1")
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Timed out", request=request)
+
+        client = LlmClient(cfg)
+        client._client._transport = httpx.MockTransport(handler)
+        with pytest.raises(InferenceError) as exc_info:
+            await client.complete([{"role": "user", "content": "Hi"}])
+        assert "timed out" in str(exc_info.value).lower()
+        assert exc_info.value.reason == "timeout"
         await client.aclose()
 
     @pytest.mark.asyncio

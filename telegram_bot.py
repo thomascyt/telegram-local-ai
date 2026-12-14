@@ -35,16 +35,18 @@ import asyncio
 import logging
 from dataclasses import dataclass
 
-from conversation import ConversationManager, ConversationResponse, build_system_prompt
+from conversation import ConversationManager, ConversationResponse
 from llm_client import InferenceError, LlmClient
 from persistence import PersistenceStore
 from telegram import Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 from web_search import WebSearchClient, WebSearchError
@@ -94,14 +96,20 @@ def _friendly_error_message(exc: InferenceError) -> str:
     """Return a user-friendly reply for an :class:`InferenceError`.
 
     Detects the "backend is not serving" state — HTTP 404 (endpoint not
-    found) or 502/503 (service unavailable) on the ``/chat/completions``
-    endpoint — which is what happens when the local Ollama server is down
-    (e.g. stopped to free up VRAM).  In that case we return a friendly
-    message instead of leaking a raw HTTP error to the user.  Any other
-    failure falls back to the generic ``Inference failed`` reply.
+    found), 502/503 (service unavailable), or a connection failure — which is
+    what happens when the local Ollama server is down (e.g. stopped to free
+    up VRAM), as well as inference timeouts.  In those cases we return a
+    friendly message instead of leaking a raw HTTP error to the user.  Any
+    other failure falls back to the generic ``Inference failed`` reply.
     """
     status = getattr(exc, "status_code", None)
-    if status in (404, 502, 503):
+    reason = getattr(exc, "reason", None)
+    if reason == "timeout":
+        return (
+            "⏳ Ollama took too long to respond (timed out). "
+            "Try again or check if it is overloaded."
+        )
+    if reason == "connect" or status in (404, 502, 503):
         return (
             "🫙 Ollama is currently down (likely stopped to free up VRAM). "
             "Restart it and I'll run inference again. 🙂"
@@ -313,8 +321,9 @@ class TelegramBot:
         if not self._config.search_enabled:
             await update.message.reply_text(  # type: ignore[attr-defined]
                 "Web search is not enabled on this bot. "
-                "Ask the admin to set ``SEARCH_ENABLED=true`` and provide "
-                "a Brave Search API key (``BRAVE_API_KEY``)."
+                "Ask the admin to set `SEARCH_ENABLED=true` and provide "
+                "a Brave Search API key (`BRAVE_API_KEY`).",
+                parse_mode="Markdown",
             )
             return
 
@@ -326,8 +335,9 @@ class TelegramBot:
             await update.message.reply_text(  # type: ignore[attr-defined]
                 f"Web search *tool* is currently *{state}* for you. "
                 "When *ON*, the model decides on its own whether to search "
-                "for current information. Use ``/search on`` or ``/search off`` "
-                "to toggle, or ``/search <query>`` for a one-off search."
+                "for current information. Use `/search on` or `/search off` "
+                "to toggle, or `/search <query>` for a one-off search.",
+                parse_mode="Markdown",
             )
             return
 
@@ -338,30 +348,33 @@ class TelegramBot:
                 "Web search *tool* is now *ON* for you. The model will call "
                 "the web search tool on its own when it needs current "
                 "information (news, scores, prices, weather, etc.). "
-                "Use ``/search off`` to disable."
+                "Use `/search off` to disable.",
+                parse_mode="Markdown",
             )
         elif action == "off":
             context.user_data["search_enabled"] = False  # type: ignore[index]
             await update.message.reply_text(  # type: ignore[attr-defined]
                 "Web search *tool* is now *OFF* for you. The model will no "
                 "longer search the web; it answers from knowledge only. "
-                "Use ``/search on`` to re-enable, or ``/search <query>`` for "
-                "a one-off search."
+                "Use `/search on` to re-enable, or `/search <query>` for "
+                "a one-off search.",
+                parse_mode="Markdown",
             )
         elif action == "query":
             # ``/search query <text>`` – one-off search + LLM summary.
             query = " ".join(args[1:]).strip()
             if not query:
                 await update.message.reply_text(  # type: ignore[attr-defined]
-                    "Usage: ``/search query <your question>``"
+                    "Usage: `/search query <your question>`",
+                    parse_mode="Markdown",
                 )
                 return
             await self._search_and_reply(update, context, query)
         else:
             await update.message.reply_text(  # type: ignore[attr-defined]
-                f"Unknown action: ``{action}``. Use ``/search on``, "
-                "``/search off``, ``/search`` (status), or "
-                "``/search query <your question>`` for a one-off search."
+                f"Unknown action: {action}. Use /search on, "
+                "/search off, /search (status), or "
+                "/search query <your question> for a one-off search."
             )
 
     async def _search_and_reply(
@@ -415,18 +428,19 @@ class TelegramBot:
                 "No conversation history yet. Say something!"
             )
             return
-        # Show last 20 messages (10 user/assistant pairs).
+        # Show last 20 messages (10 user/assistant pairs).  Sent as plain text
+        # so Markdown syntax stored inside replies (e.g. code fences, *, _)
+        # cannot break Telegram entity parsing.
         recent = messages[-20:] if len(messages) > 20 else messages
         parts: list[str] = []
         for m in recent:
             role = m.get("role", "?").capitalize()
             content = str(m.get("content", ""))[:200]  # truncate long replies
-            parts.append(f"*{role}:*\n```\n{content}\n```")
+            parts.append(f"{role}:\n{content}")
         history_text = "\n\n".join(parts)
+        header = f"Conversation History (last {len(recent)} messages):\n\n"
         await update.message.reply_text(  # type: ignore[attr-defined]
-            f"*Conversation History* (last {len(recent)} messages):\n\n"
-            f"{history_text[:4000]}",  # Telegram message length cap
-            parse_mode="Markdown",
+            f"{header}{history_text}"[:4096],  # Telegram message length cap
         )
 
     # ── Message handler ────────────────────────────────────────────────
@@ -438,13 +452,15 @@ class TelegramBot:
         if not update.effective_user:
             logger.warning("No effective user found")
             return
+        if not update.message:
+            return
         user_id = update.effective_user.id  # type: ignore[union-attr]
         logger.info("Message from user %d", user_id)
 
-        # --- allow-list check ---
-        if self._config.telegram_allowed_user_ids and not self._config.is_user_allowed(user_id):
+        # --- allow-list check (fail closed when allow-list is empty) ---
+        if not self._config.is_user_allowed(user_id):
             logger.warning("User %d not allowed", user_id)
-            await update.message.reply_text(  # type: ignore[attr-defined]
+            await update.message.reply_text(
                 "❌ You are not allowed to use this bot."
             )
             return
@@ -496,6 +512,24 @@ class TelegramBot:
 
     # ── Application factory ────────────────────────────────────────────
 
+    async def _guard_update(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Global group -1 guard: drop non-message updates and enforce allow-list."""
+        if update.message is None:
+            raise ApplicationHandlerStop
+        user = update.effective_user
+        if user is None or not self._config.is_user_allowed(user.id):
+            if user is not None:
+                logger.warning("User %d not allowed", user.id)
+                try:
+                    await update.message.reply_text(
+                        "❌ You are not allowed to use this bot."
+                    )
+                except Exception:
+                    logger.exception("Failed to send unauthorized reply")
+            raise ApplicationHandlerStop
+
     def build_application(self) -> Application:
         """Create a :class:`telegram.ext.Application` with all handlers wired.
 
@@ -506,6 +540,9 @@ class TelegramBot:
             .token(self._config.telegram_bot_token)
             .build()
         )
+
+        # Global guard runs before all commands and message handlers.
+        app.add_handler(TypeHandler(Update, self._guard_update), group=-1)
 
         # Command handlers
         app.add_handler(CommandHandler("start", self._cmd_start))

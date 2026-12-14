@@ -7,7 +7,7 @@ Messages are routed through a conversation manager that budgets tokens, enforces
 
 - **Per-user conversation history** with automatic trimming when context budget is exceeded
 - **Async concurrency control** — one request at a time per user (`asyncio.Lock`)
-- **Slash commands**: `/start`, `/help`, `/new` (clear), `/status`, `/model`, `/stats`, `/history`
+- **Slash commands**: `/start`, `/help`, `/new` (clear), `/status`, `/model`, `/stats`, `/history`, `/search`
 - **User allow-list** — only authorised Telegram user IDs can interact
 - **Web search via tool calling** — optional Brave Search integration; the model can invoke a `web_search` tool on its own (`/search on`) or run a one-off (`/search query <question>`). Per-user, off by default
 - **All secrets via environment variables** — nothing hardcoded
@@ -40,8 +40,8 @@ pip install -r requirements.txt
 | `CONTEXT_LENGTH` | No | `8192` | Token capacity of the context window |
 | `MAX_TOKENS` | No | `4096` | Maximum output tokens per response |
 | `TEMPERATURE` | No | `0.7` | Sampling temperature (range 0–2) |
-| `THINKING_MODE` | No | `false` | Enable reasoning/thinking mode (`true`/`false`) |
-| `INFERENCE_TIMEOUT` | No | `120` | Seconds to wait for LLM response |
+| `THINKING_MODE` | No | `false` | Parsed for compatibility (not applied — Ollama controls thinking via the Modelfile) |
+| `INFERENCE_TIMEOUT` | No | `120` (`300` in Docker) | Seconds to wait for LLM response |
 | `HISTORY_LIMIT` | No | `12` | Maximum conversation turns per user |
 | `SEARCH_ENABLED` | No | `false` | Admin master switch for web search |
 | `BRAVE_API_KEY` | No | *(empty = search disabled)* | Brave Search API key (see [Web search](#web-search-brave-search)) |
@@ -92,9 +92,6 @@ export TELEGRAM_ALLOWED_USER_IDS="123456789"
 
 # Run directly
 python telegram_bot.py
-
-# Or as a module
-python -m telegram-local-ai
 ```
 
 ## Deployment & Troubleshooting
@@ -230,6 +227,7 @@ All 168 tests run offline with mocked back-ends (no network required).
 config.py              # Immutable config from environment variables
 llm_client.py          # Async HTTP client for LLM inference
 conversation.py        # Per-user conversation manager with context budgeting
+persistence.py         # Best-effort SQLite persistence for history and stats
 telegram_bot.py        # Telegram bot front-end (python-telegram-bot v22)
 calculator.py          # Simple math utilities (test utility)
 web_search.py          # Brave Search API client (web-search tool)

@@ -133,7 +133,10 @@ def _parse_url_strict(name: str, default: str) -> str:
     value = _env(name)
     if value is None:
         value = default
-    parsed = urllib.parse.urlparse(value)
+    try:
+        parsed = urllib.parse.urlparse(value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} is not a valid URL: {exc}") from exc
     if parsed.scheme not in ("http", "https"):
         raise RuntimeError(
             f"{name} must use http or https scheme, got {parsed.scheme!r}"
@@ -146,12 +149,19 @@ def _parse_url_strict(name: str, default: str) -> str:
         raise RuntimeError(
             f"{name} must not contain embedded credentials, got {value!r}"
         )
-    # Validate port number if present
-    hostname = parsed.hostname
-    port_str = parsed.port
-    if port_str is not None and (port_str < 1 or port_str > 65535):
+    # Validate hostname and port number if present
+    try:
+        hostname = parsed.hostname
+        port_num = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"{name} has invalid host or port: {exc}") from exc
+    if not hostname:
         raise RuntimeError(
-            f"{name} has invalid port number: {port_str}"
+            f"{name} must include a hostname, got {value!r}"
+        )
+    if port_num is not None and (port_num < 1 or port_num > 65535):
+        raise RuntimeError(
+            f"{name} has invalid port number: {port_num}"
         )
     return value
 
@@ -196,7 +206,7 @@ class Config:
     thinking_mode: bool = False
     inference_timeout: int = 120
     history_limit: int = 12
-    brave_api_key: str | None = None
+    brave_api_key: str | None = field(default=None, repr=False)
     search_enabled: bool = False
     persistence_db: str = ""
     history_retention_days: int = 30

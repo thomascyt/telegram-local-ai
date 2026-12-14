@@ -298,20 +298,21 @@ class ConversationManager:
         self,
         user_id: int,
         llm_client: Any,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         enable_web_search: bool,
     ) -> Any:
         """Run inference, executing web-search tool calls as they arise.
 
         When ``enable_web_search`` is ``True`` and the model returns
-        ``tool_calls``, the tool is executed and the results are appended as
-        ``tool`` messages before re-invoking inference, up to
-        :data:`MAX_TOOL_CALL_ITERATIONS` iterations.  When the model produces
-        a plain text reply (or search is disabled) the final result is
+        ``tool_calls``, the assistant's tool-call message and the corresponding
+        ``tool`` result messages are appended before re-invoking inference, up
+        to :data:`MAX_TOOL_CALL_ITERATIONS` iterations.  When the model
+        produces a plain text reply (or search is disabled) the final result is
         returned directly.
 
-        The *messages* list is mutated in place with tool messages; the
-        caller is responsible for discarding those before persisting history.
+        The *messages* list is mutated in place with intermediate tool
+        messages; callers should pass a dedicated prompt copy so stored
+        conversation history stays well-formed.
         """
         # The tool schema is only attached when the user opted in via
         # ``/search on``; ``/search off`` sends no tool at all.
@@ -332,27 +333,72 @@ class ConversationManager:
             if not tool_calls:
                 return assistant_reply
 
+            # Echo the assistant message carrying tool_calls before appending
+            # tool results so the follow-up request is a valid OpenAI tool
+            # exchange.
+            raw_message = None
+            if isinstance(raw, dict):
+                choices = raw.get("choices")
+                if (
+                    isinstance(choices, list)
+                    and choices
+                    and isinstance(choices[0], dict)
+                ):
+                    msg = choices[0].get("message")
+                    if isinstance(msg, dict):
+                        raw_message = msg
+
+            if raw_message is not None:
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": raw_message.get("content"),
+                    "tool_calls": raw_message.get("tool_calls", []),
+                }
+            else:
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            },
+                        }
+                        for call in tool_calls
+                    ],
+                }
+            current_messages.append(assistant_msg)
+
             # Execute each declared tool call and append its result.
             for call in tool_calls:
                 if call.name != "web_search":
                     logger.warning(
                         "Ignoring unsupported tool call: %r", call.name
                     )
-                    continue
-                args = parse_tool_arguments(call.arguments)
-                query = str(args.get("query", "")).strip()
-                if not query:
-                    logger.warning(
-                        "web_search called with no query; skipping"
-                    )
-                    result_text = "web_search returned no query."
+                    result_text = f"Unsupported tool: {call.name}."
                 else:
-                    result_text = await self._execute_web_search(query)
-                    if result_text:
-                        # One-off searches record themselves via the bot; the
-                        # tool-calling path has no such hook, so count it here.
-                        # (A search that returned no context is not counted.)
-                        self._record_search(user_id)
+                    args = parse_tool_arguments(call.arguments)
+                    query = str(args.get("query", "")).strip()
+                    if not query:
+                        logger.warning(
+                            "web_search called with no query; skipping"
+                        )
+                        result_text = "web_search returned no query."
+                    else:
+                        search_result = await self._execute_web_search(query)
+                        if search_result:
+                            # One-off searches record themselves via the bot; the
+                            # tool-calling path has no such hook, so count it here.
+                            # (A search that returned no context is not counted.)
+                            self._record_search(user_id)
+                            result_text = search_result
+                        else:
+                            result_text = (
+                                "No web search results found for this query."
+                            )
                 current_messages.append(
                     {
                         "role": "tool",
@@ -370,7 +416,7 @@ class ConversationManager:
         )
         return assistant_reply
 
-    async def _execute_web_search(self, query: str) -> str:
+    async def _execute_web_search(self, query: str) -> str | None:
         """Run a Brave web search and return formatted context, or ``None``.
 
         Returns an empty-context ``None`` when no results are found or when
@@ -424,11 +470,12 @@ class ConversationManager:
             (used by the ``/search query`` one-off path).
         enable_web_search:
             When ``True``, the ``web_search`` tool is advertised to a
-            tool-calling model.  If the model returns a ``tool_calls`` entry,
-            the tool is executed via ``llm_client`` (which must expose an
-            ``execute_tool`` callable) and the results are fed back for a
-            follow-up inference, up to :data:`MAX_TOOL_CALL_ITERATIONS`.
-            When ``False``, the tool is never sent and no tool handling runs.
+            tool-calling model and the web-search system prompt is sent for
+            this request.  If the model returns a ``tool_calls`` entry, the
+            tool is executed via :meth:`_execute_web_search` and the results
+            are fed back for a follow-up inference, up to
+            :data:`MAX_TOOL_CALL_ITERATIONS`.  When ``False``, the tool is
+            never sent and no tool handling runs.
 
         Returns
         -------
@@ -482,9 +529,17 @@ class ConversationManager:
             else:
                 messages = list(temp_history)  # trimmed history + user message
 
-            # Inject web-search context as a system message (before inference).
+            # Build the outgoing prompt as a separate copy so ephemeral
+            # adjustments (web-search system prompt, one-off search context,
+            # tool calls) never leak into committed conversation history.
+            prompt: list[dict[str, Any]] = list(messages)
+            if enable_web_search:
+                prompt[0] = {
+                    "role": "system",
+                    "content": build_system_prompt(True),
+                }
             if search_context:
-                messages.insert(
+                prompt.insert(
                     1,
                     {
                         "role": "system",
@@ -496,7 +551,7 @@ class ConversationManager:
             # if the model asks to use it, execute the tool and re-invoke
             # until it produces a final answer or we hit the iteration cap.
             assistant_reply = await self._run_with_tools(
-                user_id, llm_client, messages, enable_web_search
+                user_id, llm_client, prompt, enable_web_search
             )
             reply_text = assistant_reply.text if hasattr(assistant_reply, 'text') else str(assistant_reply)
 
@@ -520,18 +575,16 @@ class ConversationManager:
                     )
 
             # Step 3: Commit the COMPLETE exchange only after success.
-            #   - Drop any ``tool`` messages ``_run_with_tools`` appended so the
-            #     stored history stays well-formed (system + turns, no orphaned
-            #     tool results).
+            #   - ``messages`` never contained ephemeral search context or
+            #     ``tool`` messages, so stored history stays well-formed.
             #   - Append the assistant message.
             #   - Trim again for history_limit
-            committed = [m for m in messages if m.get("role") != "tool"]
             if not reply_text or not reply_text.strip():
                 # The model returned an empty reply (e.g. the tool-call cap was
                 # hit while it was still emitting tool calls). Keep a non-empty
                 # fallback so the stored history is well-formed.
                 reply_text = "I couldn't produce a final answer right now."
-            self._histories[user_id] = list(committed)
+            self._histories[user_id] = list(messages)
             self._histories[user_id].append(
                 {"role": "assistant", "content": reply_text}
             )

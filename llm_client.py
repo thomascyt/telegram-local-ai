@@ -59,9 +59,16 @@ class InferenceStats:
 class InferenceError(Exception):
     """Raised when an inference call fails."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        reason: str | None = None,
+    ) -> None:
         super().__init__(message)
-        self.status_code = status_code  # type: ignore[assignment]
+        self.status_code = status_code
+        self.reason = reason
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -160,7 +167,7 @@ def _extract_tool_calls(data: dict[str, Any]) -> list[ToolCall]:
 
 
 def _build_chat_request(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     model: str,
     max_tokens: int,
     temperature: float,
@@ -241,7 +248,7 @@ class LlmClient:
 
     async def complete(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None = None,
     ) -> InferenceResult:
@@ -278,11 +285,13 @@ class LlmClient:
         except httpx.TimeoutException:
             raise InferenceError(
                 f"Inference request timed out after "
-                f"{self._config.inference_timeout}s"
+                f"{self._config.inference_timeout}s",
+                reason="timeout",
             ) from None
         except httpx.ConnectError as exc:
             raise InferenceError(
                 f"Connection failed to {self._endpoint}",
+                reason="connect",
             ) from exc
         except httpx.RequestError as exc:
             raise InferenceError(

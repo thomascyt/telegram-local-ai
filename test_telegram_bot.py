@@ -357,7 +357,13 @@ class TestCmdHistory:
         msg = _MockMessage(text="/history", user=_MockUser(ALLOWED_UID))
         ctx = _make_context()
         await bot._cmd_history(_MockUpdate(message=msg), ctx)  # type: ignore[arg-type]
-        # Each part is truncated to 200 chars; text content in reply should include it
+        reply = msg.reply_text_log
+        assert reply is not None
+        text, kwargs = reply
+        assert len(text) <= 4096
+        assert "x" * 200 in text
+        assert "x" * 201 not in text
+        assert "parse_mode" not in kwargs
 
 
 # ──────────── Message handler — happy path ───────────────────────────
@@ -847,3 +853,229 @@ class TestHandleMessageSearchWiring:
         assert kwargs["enable_web_search"] is False
         # State untouched.
         assert ctx.user_data.get("search_enabled") is not True
+
+
+# ──────────── Allow-list, guard & formatting regression tests ────────
+
+
+class TestAllowListAndEdgeCases:
+    @staticmethod
+    def _prepare_offline_app(app: Any) -> None:
+        """Mark a built Application initialized so process_update runs offline."""
+        app._initialized = True
+
+    @pytest.mark.asyncio
+    async def test_empty_allowlist_rejects_message(self):
+        """An empty TELEGRAM_ALLOWED_USER_IDS must fail closed (reject all)."""
+        from unittest.mock import patch
+
+        cm = _mock_cm()
+        cfg = _make_config(telegram_allowed_user_ids=frozenset())
+        bot = _build_bot(config=cfg, cm=cm)
+        msg = _MockMessage(text="Hello", user=_MockUser(ALLOWED_UID))
+        ctx = _make_context()
+
+        with patch("telegram_bot.LlmClient"):
+            await bot._handle_message(_MockUpdate(message=msg), ctx)  # type: ignore[arg-type]
+
+        cm.respond.assert_not_awaited()
+        assert msg.reply_text_log is not None
+        assert "not allowed" in msg.reply_text_log[0].lower()
+
+    @pytest.mark.asyncio
+    async def test_stranger_status_rejected_via_process_update(self):
+        """Non-allowed user invoking /status is blocked by the group -1 guard."""
+        from datetime import datetime, timezone
+        from telegram import Chat, Message, MessageEntity, Update, User
+
+        bot = _build_bot(config=_make_config(telegram_allowed_user_ids=frozenset([ALLOWED_UID])))
+        app = bot.build_application()
+        self._prepare_offline_app(app)
+
+        sent: list[dict[str, Any]] = []
+
+        fake_tg_bot = mock.MagicMock()
+
+        async def _send_message(**kwargs: Any):
+            sent.append(kwargs)
+            return None
+
+        fake_tg_bot.send_message = _send_message
+
+        msg = Message(
+            message_id=1,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=999, type="private"),
+            from_user=User(id=999, is_bot=False, first_name="Stranger"),
+            text="/status",
+            entities=[MessageEntity(type="bot_command", offset=0, length=7)],
+        )
+        msg.set_bot(fake_tg_bot)
+        update = Update(update_id=1, message=msg)
+
+        await app.process_update(update)
+
+        assert len(sent) == 1
+        assert "not allowed" in sent[0]["text"].lower()
+        assert "Current Settings" not in sent[0]["text"]
+
+    @pytest.mark.asyncio
+    async def test_stranger_search_query_rejected_via_process_update(self):
+        """Non-allowed user invoking /search query cannot call Brave or LLM."""
+        from datetime import datetime, timezone
+        from telegram import Chat, Message, MessageEntity, Update, User
+
+        cm = _mock_cm()
+        cfg = _make_config(
+            telegram_allowed_user_ids=frozenset([ALLOWED_UID]),
+            search_enabled=True,
+            brave_api_key="TESTKEY",
+        )
+        bot = _build_bot(config=cfg, cm=cm)
+        app = bot.build_application()
+        self._prepare_offline_app(app)
+
+        sent: list[dict[str, Any]] = []
+        fake_tg_bot = mock.MagicMock()
+
+        async def _send_message(**kwargs: Any):
+            sent.append(kwargs)
+            return None
+
+        fake_tg_bot.send_message = _send_message
+
+        cmd_text = "/search query weather"
+        msg = Message(
+            message_id=2,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=999, type="private"),
+            from_user=User(id=999, is_bot=False, first_name="Stranger"),
+            text=cmd_text,
+            entities=[MessageEntity(type="bot_command", offset=0, length=7)],
+        )
+        msg.set_bot(fake_tg_bot)
+        update = Update(update_id=2, message=msg)
+
+        search_called = False
+
+        def _fail_if_called(*a: Any, **k: Any):
+            nonlocal search_called
+            search_called = True
+            raise AssertionError("WebSearchClient must not be called for strangers")
+
+        with mock.patch("telegram_bot.WebSearchClient", side_effect=_fail_if_called):
+            await app.process_update(update)
+
+        assert not search_called
+        cm.respond.assert_not_awaited()
+        assert len(sent) == 1
+        assert "not allowed" in sent[0]["text"].lower()
+
+    @pytest.mark.asyncio
+    async def test_edited_message_ignored_without_error(self):
+        """Edited messages (update.message is None) are silently ignored."""
+        from datetime import datetime, timezone
+        from telegram import Chat, Message, Update, User
+
+        cm = _mock_cm()
+        bot = _build_bot(cm=cm)
+        app = bot.build_application()
+        self._prepare_offline_app(app)
+
+        sent: list[dict[str, Any]] = []
+        fake_tg_bot = mock.MagicMock()
+
+        async def _send_message(**kwargs: Any):
+            sent.append(kwargs)
+            return None
+
+        fake_tg_bot.send_message = _send_message
+
+        edited = Message(
+            message_id=3,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=ALLOWED_UID, type="private"),
+            from_user=User(id=ALLOWED_UID, is_bot=False, first_name="Owner"),
+            text="edited text",
+        )
+        edited.set_bot(fake_tg_bot)
+        update = Update(update_id=3, edited_message=edited)
+        assert update.message is None
+
+        with mock.patch("telegram_bot.LlmClient") as llm_cls:
+            await app.process_update(update)
+
+        llm_cls.assert_not_called()
+        cm.respond.assert_not_awaited()
+        assert sent == []
+
+    @pytest.mark.asyncio
+    async def test_history_sent_as_plain_text_with_markdown_content(self):
+        """Stored replies with code fences or unmatched Markdown send as plain text."""
+        msgs = [
+            {"role": "user", "content": "show code"},
+            {"role": "assistant", "content": "```python\nprint('hi')\n```\n*unclosed"},
+        ]
+        cm = _mock_cm(messages=msgs)
+        bot = _build_bot(cm=cm)
+        msg = _MockMessage(text="/history", user=_MockUser(ALLOWED_UID))
+        ctx = _make_context()
+
+        await bot._cmd_history(_MockUpdate(message=msg), ctx)  # type: ignore[arg-type]
+
+        reply = msg.reply_text_log
+        assert reply is not None
+        text, kwargs = reply
+        assert "parse_mode" not in kwargs
+        assert "```python" in text
+        assert len(text) <= 4096
+
+    @pytest.mark.asyncio
+    async def test_search_replies_formatting(self):
+        """Static /search replies use Markdown; unknown action stays plain text."""
+        cfg = _make_config(search_enabled=True)
+        bot = _build_bot(config=cfg)
+
+        msg_on = _MockMessage(text="/search on", user=_MockUser(ALLOWED_UID))
+        ctx = _make_context(user_data={})
+        ctx.args = ["on"]
+        await bot._cmd_search(_MockUpdate(message=msg_on), ctx)  # type: ignore[arg-type]
+        assert msg_on.reply_text_log is not None
+        assert msg_on.reply_text_log[1].get("parse_mode") == "Markdown"
+        assert "``" not in msg_on.reply_text_log[0]
+
+        msg_bad = _MockMessage(text="/search bogus", user=_MockUser(ALLOWED_UID))
+        ctx_bad = _make_context(user_data={})
+        ctx_bad.args = ["bogus"]
+        await bot._cmd_search(_MockUpdate(message=msg_bad), ctx_bad)  # type: ignore[arg-type]
+        assert msg_bad.reply_text_log is not None
+        assert "parse_mode" not in msg_bad.reply_text_log[1]
+        assert "``" not in msg_bad.reply_text_log[0]
+
+    @pytest.mark.asyncio
+    async def test_friendly_error_message_for_timeout_and_connect(self):
+        """Timeout and ConnectError reasons produce friendly messages."""
+        cm_timeout = _mock_cm(
+            respond_raises=InferenceError("timed out after 120s", reason="timeout")
+        )
+        bot = _build_bot(cm=cm_timeout)
+        msg = _MockMessage(text="Hi", user=_MockUser(ALLOWED_UID))
+        ctx = _make_context()
+
+        from unittest.mock import patch
+
+        with patch("telegram_bot.LlmClient"):
+            await bot._handle_message(_MockUpdate(message=msg), ctx)  # type: ignore[arg-type]
+        assert msg.reply_text_log is not None
+        assert "timed out" in msg.reply_text_log[0].lower()
+        assert "Inference failed" not in msg.reply_text_log[0]
+
+        cm_conn = _mock_cm(
+            respond_raises=InferenceError("Connection failed", reason="connect")
+        )
+        bot2 = _build_bot(cm=cm_conn)
+        msg2 = _MockMessage(text="Hi", user=_MockUser(ALLOWED_UID))
+        with patch("telegram_bot.LlmClient"):
+            await bot2._handle_message(_MockUpdate(message=msg2), ctx)  # type: ignore[arg-type]
+        assert msg2.reply_text_log is not None
+        assert "Ollama is currently down" in msg2.reply_text_log[0]

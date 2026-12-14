@@ -390,14 +390,13 @@ class TestRespondConcurrency:
 
         t0 = asyncio.get_event_loop().time()
         await asyncio.gather(
-            timer("A", delay=0.1),
-            timer("B", delay=0.05),
+            timer("A", delay=0.15),
+            timer("B", delay=0.10),
         )
         total_wall = asyncio.get_event_loop().time() - t0
 
-        # If blocked sequentially, wall time ≥ 0.15 s.  Concurrently it should be ≈ 0.1 s.
-        # Allow generous tolerance for CI slowness.
-        assert total_wall < 0.2, f"Users appear serialised (wall={total_wall:.3f}s); expected concurrent (< 0.2s)"
+        # If blocked sequentially, wall time ≥ 0.25 s.  Concurrently it should be ≈ 0.15 s.
+        assert total_wall < 0.22, f"Users appear serialised (wall={total_wall:.3f}s); expected concurrent (< 0.22s)"
 
     @pytest.mark.asyncio
     async def test_same_user_race_no_duplicate_history(self):
@@ -1000,3 +999,137 @@ class TestBuildSystemPrompt:
         prompt = build_system_prompt(False)
         assert "web_search" not in prompt
         assert "helpful assistant" in prompt
+
+
+class TestSearchContextAndToolProtocol:
+    """Regression tests for ephemeral search context, web-search system prompt,
+    and valid OpenAI tool-call round-trip messages."""
+
+    @pytest.mark.asyncio
+    async def test_one_off_search_context_not_kept_in_history(self):
+        cm = _short()
+        captured: list[list[dict]] = []
+
+        async def _complete(messages, *, tools=None):
+            captured.append(list(messages))
+            return InferenceResult(text="Paris is the capital.")
+
+        llm = MagicMock()
+        llm.complete = AsyncMock(side_effect=_complete)
+
+        search_ctx = "Paris is the capital of France (population ~2.1M)."
+        resp = await cm.respond(
+            7, "What is the capital of France?", llm, search_context=search_ctx
+        )
+
+        # Search context WAS sent to the LLM on this turn (with the plain prompt).
+        assert len(captured) == 1
+        assert captured[0][0]["content"] == cm.system_prompt
+        assert any(search_ctx in str(m.get("content", "")) for m in captured[0])
+
+        # Search context must NOT leak into snapshot or stored history.
+        assert not any(search_ctx in str(m.get("content", "")) for m in resp.snapshot)
+        stored = await cm.get_messages(7)
+        assert stored is not None
+        assert not any(search_ctx in str(m.get("content", "")) for m in stored)
+
+        # A follow-up turn must NOT carry the previous one-off search context.
+        await cm.respond(7, "And Germany?", llm)
+        assert len(captured) == 2
+        assert not any(search_ctx in str(m.get("content", "")) for m in captured[1])
+
+    @pytest.mark.asyncio
+    async def test_web_search_system_prompt_sent_only_in_prompt(self):
+        from conversation import build_system_prompt
+
+        cm = _short()
+        captured: list[list[dict]] = []
+
+        async def _complete(messages, *, tools=None):
+            captured.append(list(messages))
+            return InferenceResult(text="Sunny.")
+
+        llm = MagicMock()
+        llm.complete = AsyncMock(side_effect=_complete)
+
+        resp = await cm.respond(7, "Weather today?", llm, enable_web_search=True)
+
+        # Outgoing prompt used the web-search system prompt.
+        assert captured[0][0]["content"] == build_system_prompt(True)
+        assert "web_search" in captured[0][0]["content"]
+
+        # Stored history and snapshot keep the plain system prompt.
+        assert resp.snapshot[0]["content"] == cm.system_prompt
+        stored = await cm.get_messages(7)
+        assert stored is not None
+        assert stored[0]["content"] == cm.system_prompt
+
+        # Subsequent call with web search off sends the plain prompt again.
+        await cm.respond(7, "Thanks!", llm, enable_web_search=False)
+        assert captured[1][0]["content"] == cm.system_prompt
+
+    @pytest.mark.asyncio
+    async def test_tool_call_followup_includes_assistant_tool_calls_message(self):
+        cm = _short()
+        tc = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": '{"query": "weather"}'},
+        }
+        llm = _ToolMockLLM([[tc], []])
+
+        with patch.object(
+            ConversationManager,
+            "_execute_web_search",
+            new=AsyncMock(return_value="20C and sunny"),
+        ):
+            resp = await cm.respond(7, "weather?", llm, enable_web_search=True)
+
+        assert resp.text == "final answer"
+        assert len(llm.calls) == 2
+        followup_msgs, _ = llm.calls[1]
+        # Follow-up must contain assistant(tool_calls) immediately before tool(result).
+        assert followup_msgs[-2]["role"] == "assistant"
+        assert followup_msgs[-2]["tool_calls"] == [tc]
+        assert followup_msgs[-1] == {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "web_search",
+            "content": "20C and sunny",
+        }
+        # Neither intermediate message leaked into stored history.
+        stored = await cm.get_messages(7)
+        assert stored is not None
+        assert [m["role"] for m in stored] == ["system", "user", "assistant"]
+
+    @pytest.mark.asyncio
+    async def test_failed_search_returns_explicit_text_not_none(self, tmp_path):
+        store = PersistenceStore(str(tmp_path / "history.db"))
+        cm = ConversationManager(
+            context_length=4096,
+            max_tokens=64,
+            history_limit=5,
+            persistence_store=store,
+        )
+        tc = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": '{"query": "obscure"}'},
+        }
+        llm = _ToolMockLLM([[tc], []])
+
+        with patch.object(
+            ConversationManager,
+            "_execute_web_search",
+            new=AsyncMock(return_value=None),
+        ):
+            await cm.respond(7, "find obscure?", llm, enable_web_search=True)
+
+        followup_msgs, _ = llm.calls[1]
+        tool_msg = followup_msgs[-1]
+        assert tool_msg["role"] == "tool"
+        assert isinstance(tool_msg["content"], str)
+        assert len(tool_msg["content"]) > 0
+        # Empty/failed search must not increment the lifetime search counter.
+        rec = store.get_user_record(7)
+        assert rec is None or rec.total_searches == 0
